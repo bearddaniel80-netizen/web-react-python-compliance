@@ -1,0 +1,149 @@
+x-runtime: &build-target
+    target: runtime
+
+x-env: &environment-file
+    env_file: ../../common.env
+
+x-secrets: &secrets-default
+    secrets:
+      - fastapi_internal_key
+      - minio_app_user
+      - minio_app_password
+
+x-public-networks: &public-network
+    networks:
+      - public
+ 
+x-private-networks: &private-network
+    networks:
+      - backend
+
+services:
+  caddy:
+    <<: *public-network
+    image: localhost:5000/myapp/caddy:${rolling_update}
+    ports:
+      - target: 80
+        published: 80
+        mode: host
+      - target: 443
+        published: 443
+        mode: host
+      - target: 443
+        published: 443
+        protocol: udp
+        mode: host
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.labels.edge == true]
+
+  minio:
+    <<: [*environment-file, *private-network]
+    image: pgsty/minio:<pinned-tag>
+    # ...rest unchanged...
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.labels.storage == true]
+
+  minio-init:
+    <<: [*environment-file, *private-network]
+    image: pgsty/minio:<pinned-tag>
+    entrypoint: ["/bin/sh", "/init-minio.sh"]
+    configs:
+      - source: init_minio
+        target: /init-minio.sh
+      - source: minio_policy
+        target: /policy.json
+    secrets: [minio_root_user, minio_root_password, minio_app_user, minio_app_password]
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+    deploy:
+      mode: replicated-job
+      restart_policy:
+        condition: on-failure   # retries until minio is up
+
+  bff:
+    <<: *environment-file
+    # remove depends_on; add retry/wait logic in the app or entrypoint
+    image: localhost:5000/myapp/bff:${rolling_update}
+    secrets:
+      - fastapi_internal_key
+      - minio_app_user
+      - minio_app_password
+    environment:
+      FASTAPI_URL: http://fastapi:8000
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+    networks:
+      - public
+      - backend
+    deploy:
+      restart_policy:
+        condition: on-failure
+
+  fastapi:
+    <<: *private-network
+    # remove depends_on; add retry/wait logic in the app or entrypoint
+    image: localhost:5000/myapp/fastapi:${rolling_update}
+    deploy:
+      restart_policy:
+        condition: on-failure
+
+  frontend:
+    <<: [*environment-file, *public-network]
+    # remove depends_on; add retry/wait logic in the app or entrypoint
+    image: localhost:5000/myapp/frontend:${rolling_update}
+    deploy:
+      restart_policy:
+        condition: on-failure
+
+configs:
+  init_minio:
+    file: ../../minio/init-minio.sh
+  minio_policy:
+    file: ../../minio/policy.json
+
+# ============================================================
+# NETWORKS
+# ============================================================
+
+networks:
+
+  # Caddy <-> React
+  # Caddy <-> BFF
+  public:
+
+  # BFF <-> FastAPI
+  # BFF <-> MiniO
+  # FastAPI <-> MiniO
+  backend:
+
+
+# ============================================================
+# VOLUMES
+# ============================================================
+
+volumes:
+  caddy_data:
+  caddy_config:
+  minio_data:
+
+# ============================================================
+# SECRETS
+# ============================================================
+secrets:
+  fastapi_internal_key:
+    file: ./secrets/fastapi_internal_key.txt
+  minio_root_password:
+    file: ./secrets/minio_root_password.txt
+  minio_root_user:
+    file: ./secrets/minio_root_user.txt  
+  minio_app_password:
+    file: ./secrets/minio_app_password.txt
+  minio_app_user:
+    file: ./secrets/minio_app_user.txt

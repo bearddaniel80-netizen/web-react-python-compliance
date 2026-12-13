@@ -1,0 +1,266 @@
+x-runtime: &build-target
+    target: runtime
+
+x-env: &environment-file
+    env_file: ../../common.env
+
+x-secrets: &secrets-default
+    secrets:
+      - fastapi_internal_key
+      - minio_app_user
+      - minio_app_password
+
+x-public-networks: &public-network
+    networks:
+      - public
+
+x-semi-private-networks: &semi-network
+    networks:
+      - public
+      - backend
+
+x-private-networks: &private-network
+    networks:
+      - backend
+
+x-java-service: &java-service
+  restart: unless-stopped
+  logging: &splunk-logging
+    driver: splunk
+    options:
+      # The Docker daemon (on the host) ships the logs, so use the published port
+      splunk-url: "https://localhost:8088"
+      splunk-token: "${SPLUNK_HEC_TOKEN:-11111111-2222-3333-4444-555555555555}"
+      splunk-index: "main"
+      splunk-format: "raw"
+      splunk-insecureskipverify: "true"   # self-signed cert; remove in prod
+      tag: "{{.Name}}"
+  environment: &java-env
+    JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"
+
+services:
+
+  # ==========================================================
+  # CADDY
+  #
+  # The ONLY container exposed to the Internet.
+  # ==========================================================
+
+  caddy:
+    <<: *public-network
+
+    build: ../../caddy
+
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+
+
+  # ==========================================================
+  # Java / REACT
+  #
+  # Not exposed to the Internet.
+  # Caddy talks to it internally.
+  # ==========================================================
+
+  frontend:
+    <<: [*environment-file, *public-network, *java-service]
+
+    build:
+      <<: *build-target
+      context: ../../frontend
+
+    environment:
+      <<: *java-env
+
+    depends_on:
+      splunk:
+        condition: service_healthy
+
+  # ==========================================================
+  # BFF
+  #
+  # Browser -> BFF -> FastAPI
+  # or
+  # Browser -> BFF -> MiniO -> FastAPI
+  #
+  # BFF is NOT publicly exposed.
+  # ==========================================================
+
+  bff:
+    <<: [*environment-file, *secrets-default, *java-service, *semi-network]
+    build: 
+      <<: *build-target
+      context: ../../bff
+
+    environment:
+      <<: *java-env
+      FASTAPI_URL: http://fastapi:8000
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+
+    ports:
+      - "8080"
+
+    depends_on:
+      splunk:
+        condition: service_healthy
+
+  # ==========================================================
+  # MiniO
+  #
+  # Used to upload and download data/source files
+  # Completely private.
+  # ==========================================================
+
+  minio:
+    <<: [*environment-file, *private-network]
+    image: pgsty/minio:latest
+
+    command: server /data --console-address ":9001"
+
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+
+    secrets:
+      - minio_root_user
+      - minio_root_password
+
+    volumes:
+      - minio_data:/data
+
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+      
+  # ==========================================================
+  # MiniO
+  #
+  # Ran once to add user policy.
+  # ==========================================================
+
+  minio-init:
+    <<: [*environment-file, *private-network]
+    image: pgsty/minio:latest
+
+    depends_on:
+      minio:
+        condition: service_healthy
+
+    secrets:
+      - minio_root_user
+      - minio_root_password
+      - minio_app_user
+      - minio_app_password
+
+    volumes:
+      - ../../minio/init-minio.sh:/init-minio.sh:ro
+      - ../../minio/policy.json:/policy.json:ro
+    
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+
+    entrypoint:  ["/bin/sh", "/init-minio.sh"]
+
+  # ==========================================================
+  # FASTAPI
+  #
+  # Completely private.
+  # ==========================================================
+
+  fastapi:
+    <<: [*environment-file, *secrets-default, *private-network, *java-service]
+    build:
+      <<: *build-target
+      context: ../../fastapi
+
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      splunk:
+        condition: service_healthy
+
+    environment:
+      <<: *java-env
+      ENVIRONMENT: ${ENVIRONMENT}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+
+  # ==========================================================
+  # SPLUNL
+  #
+  # public.
+  # ==========================================================
+
+  splunk:
+    <<: *semi-network
+    image: splunk/splunk:latest
+    platform: linux/amd64
+    container_name: splunk
+    environment:
+      SPLUNK_START_ARGS: "--accept-license"
+      SPLUNK_GENERAL_TERMS: "--accept-sgt-current-at-splunk-com"
+      SPLUNK_PASSWORD: "${SPLUNK_PASSWORD:-ChangeMe123!}"
+      SPLUNK_HEC_TOKEN: "${SPLUNK_HEC_TOKEN:-11111111-2222-3333-4444-555555555555}"
+    ports:
+      - "8000:8000"   # Splunk Web
+      - "8088:8088"   # HTTP Event Collector
+    volumes:
+      - splunk_data:/opt/splunk/var
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sk https://localhost:8088/services/collector/health | grep -q HEC"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 90s
+
+# ============================================================
+# NETWORKS
+# ============================================================
+
+networks:
+
+  # Caddy <-> React
+  # Caddy <-> BFF
+  public:
+
+  # BFF <-> FastAPI
+  # BFF <-> MiniO
+  # FastAPI <-> MiniO
+  backend:
+
+
+# ============================================================
+# VOLUMES
+# ============================================================
+
+volumes:
+  caddy_data:
+  caddy_config:
+  minio_data:
+  splunk_data:
+
+# ============================================================
+# SECRETS
+# ============================================================
+secrets:
+  fastapi_internal_key:
+    file: ../../secrets/fastapi_internal_key.txt
+  minio_root_password:
+    file: ../../secrets/minio_root_password.txt
+  minio_root_user:
+    file: ../../secrets/minio_root_user.txt  
+  minio_app_password:
+    file: ../../secrets/minio_app_password.txt
+  minio_app_user:
+    file: ../../secrets/minio_app_user.txt

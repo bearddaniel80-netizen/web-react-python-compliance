@@ -1,0 +1,38 @@
+x-env: &environment-file
+    env_file: ../../common.env
+
+x-public-networks: &public-network
+    networks:
+      - public
+
+services:
+
+  # ==========================================================
+  # PLAYWRIGHT
+  #
+  # Run manually:
+  #
+  # docker compose up -d --build
+  # docker compose --profile test up
+  # ==========================================================
+
+  playwright:
+    <<: [*environment-file, *public-network]
+
+    image: mcr.microsoft.com/playwright:v1.62.0-noble
+
+    working_dir: /tests
+
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+    environment:
+      BASE_URL: https://${DOMAIN}
+
+    volumes:
+      - ./tests:/tests
+
+    ipc: host
+
+    command: npm install && npx playwright test

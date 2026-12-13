@@ -1,0 +1,281 @@
+x-runtime: &build-target
+    target: runtime
+
+x-env: &environment-file
+    env_file: ../../common.env
+
+x-secrets: &secrets-default
+    secrets:
+      - fastapi_internal_key
+      - minio_app_user
+      - minio_app_password
+
+x-public-networks: &public-network
+    networks:
+      - public
+
+x-semi-private-networks: &semi-network
+    networks:
+      - public
+      - backend
+
+x-private-networks: &private-network
+    networks:
+      - backend
+
+x-java-service: &java-service
+  restart: unless-stopped
+  logging:
+    driver: loki   # requires the Loki Docker driver plugin (see install command)
+    options:
+      # The Docker daemon (on the host) pushes the logs, so use the published port
+      loki-url: "http://localhost:3100/loki/api/v1/push"
+      loki-external-labels: "job=docker,container_name={{.Name}}"
+      loki-retries: "3"
+      mode: "non-blocking"        # don't block or fail containers if Loki is down
+      max-buffer-size: "4m"
+  environment: &java-env
+    JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"
+
+services:
+
+  # ==========================================================
+  # CADDY
+  #
+  # The ONLY container exposed to the Internet.
+  # ==========================================================
+
+  caddy:
+    <<: *public-network
+
+    build: ../../caddy
+
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+
+
+  # ==========================================================
+  # Java / REACT
+  #
+  # Not exposed to the Internet.
+  # Caddy talks to it internally.
+  # ==========================================================
+
+  frontend:
+    <<: [*environment-file, *public-network, *java-service]
+
+    build:
+      <<: *build-target
+      context: ../../frontend
+
+    environment:
+      <<: *java-env
+
+    depends_on:
+      loki:
+        condition: service_healthy
+
+  # ==========================================================
+  # BFF
+  #
+  # Browser -> BFF -> FastAPI
+  # or
+  # Browser -> BFF -> MiniO -> FastAPI
+  #
+  # BFF is NOT publicly exposed.
+  # ==========================================================
+
+  bff:
+    <<: [*environment-file, *secrets-default, *java-service, *semi-network]
+    build: 
+      <<: *build-target
+      context: ../../bff
+
+    environment:
+      <<: *java-env
+      FASTAPI_URL: http://fastapi:8000
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+
+    ports:
+      - "8080"
+
+    depends_on:
+      loki:
+        condition: service_healthy
+
+  # ==========================================================
+  # MiniO
+  #
+  # Used to upload and download data/source files
+  # Completely private.
+  # ==========================================================
+
+  minio:
+    <<: [*environment-file, *private-network]
+    image: pgsty/minio:latest
+
+    command: server /data --console-address ":9001"
+
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+
+    secrets:
+      - minio_root_user
+      - minio_root_password
+
+    volumes:
+      - minio_data:/data
+
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+      
+  # ==========================================================
+  # MiniO
+  #
+  # Ran once to add user policy.
+  # ==========================================================
+
+  minio-init:
+    <<: [*environment-file, *private-network]
+    image: pgsty/minio:latest
+
+    depends_on:
+      minio:
+        condition: service_healthy
+
+    secrets:
+      - minio_root_user
+      - minio_root_password
+      - minio_app_user
+      - minio_app_password
+
+    volumes:
+      - ../../minio/init-minio.sh:/init-minio.sh:ro
+      - ../../minio/policy.json:/policy.json:ro
+    
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+
+    entrypoint:  ["/bin/sh", "/init-minio.sh"]
+
+  # ==========================================================
+  # FASTAPI
+  #
+  # Completely private.
+  # ==========================================================
+
+  fastapi:
+    <<: [*environment-file, *secrets-default, *private-network, *java-service]
+    build:
+      <<: *build-target
+      context: ../../fastapi
+
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      loki:
+        condition: service_healthy
+
+    environment:
+      <<: *java-env
+      ENVIRONMENT: ${ENVIRONMENT}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+ 
+  # ==========================================================
+  # LOKI
+  #
+  # public.
+  # ==========================================================
+  loki:
+    <<: *semi-network
+    image: grafana/loki:${LOKI_VERSION:-3.3.2}
+    container_name: loki
+    command: -config.file=/etc/loki/local-config.yaml
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    ports:
+      - "3100:3100"
+    volumes:
+      - loki_data:/loki
+
+  # ==========================================================
+  # GRAFANA
+  #
+  # public.
+  # ==========================================================
+  grafana:
+    <<: *public-network
+    image: grafana/grafana:${GRAFANA_VERSION:-11.4.0}
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD:-admin}"
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+
+    depends_on:
+      loki:
+        condition: service_healthy
+
+# ============================================================
+# NETWORKS
+# ============================================================
+
+networks:
+
+  # Caddy <-> React
+  # Caddy <-> BFF
+  public:
+
+  # BFF <-> FastAPI
+  # BFF <-> MiniO
+  # FastAPI <-> MiniO
+  backend:
+
+
+# ============================================================
+# VOLUMES
+# ============================================================
+
+volumes:
+  caddy_data:
+  caddy_config:
+  minio_data:
+  loki_data:
+  grafana_data:
+
+# ============================================================
+# SECRETS
+# ============================================================
+secrets:
+  fastapi_internal_key:
+    file: ../../secrets/fastapi_internal_key.txt
+  minio_root_password:
+    file: ../../secrets/minio_root_password.txt
+  minio_root_user:
+    file: ../../secrets/minio_root_user.txt  
+  minio_app_password:
+    file: ../../secrets/minio_app_password.txt
+  minio_app_user:
+    file: ../../secrets/minio_app_user.txt
